@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 import numpy as np
 from fastapi import HTTPException
@@ -64,6 +64,10 @@ class Run:
     run_id: str
     num_workers: int
     learning_rate: float = LEARNING_RATE
+    # Simulated per-worker gradient compute time (seconds).  The delay is spent
+    # *outside* run.lock by the simulated driver, so the operator can still
+    # query the run and resize it while a slow worker is computing.
+    worker_delay_seconds: Dict[str, float] = field(default_factory=dict)
     weights: np.ndarray = field(default_factory=initial_weights)
     batch_index: int = 0
     committed_samples: int = 0
@@ -158,6 +162,7 @@ class Run:
                 "duplicate_reports": self.duplicate_reports,
                 "held_reports": self.held_reports,
             },
+            "worker_delay_seconds": dict(self.worker_delay_seconds),
             "verification": self.verification,
         }
 

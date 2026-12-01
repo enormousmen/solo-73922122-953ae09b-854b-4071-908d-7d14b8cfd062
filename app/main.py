@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import itertools
 import threading
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Annotated, Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from . import dataset, reference
 from .coordinator import (
@@ -19,6 +21,10 @@ from .coordinator import (
     submit_report,
 )
 from .worker import Assignment, build_report
+
+# Safety bound on auto-training rounds (a round never commits more than once);
+# the fixed plan has far fewer batches, so this only guards against infinite loops.
+MAX_AUTO_ROUNDS = 1000
 
 app = FastAPI(
     title="Elastic Batch-Synchronous Linear Classifier",
@@ -43,6 +49,23 @@ _run_ids = itertools.count(1)
 class CreateRunRequest(BaseModel):
     num_workers: int = Field(default=MAX_WORKERS, ge=1, le=MAX_WORKERS)
     learning_rate: float = Field(default=0.5, gt=0.0, le=2.0)
+    # Optional simulated gradient-compute delay per worker, e.g.
+    # {"worker-2": 1.0} makes worker-2 slow.  The delay is spent without the
+    # run lock held, so status/resize calls interleave with the computation.
+    worker_delay_seconds: Dict[str, float] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_delays(self):
+        for worker_id, delay in self.worker_delay_seconds.items():
+            if worker_id not in {f"worker-{i}" for i in range(MAX_WORKERS)}:
+                raise ValueError(
+                    f"unknown worker {worker_id!r}; expected worker-0..worker-{MAX_WORKERS - 1}"
+                )
+            if not 0.0 <= float(delay) <= 60.0:
+                raise ValueError(
+                    f"worker_delay_seconds[{worker_id!r}] must be within [0, 60] seconds"
+                )
+        return self
 
 
 class ResizeRequest(BaseModel):
@@ -80,37 +103,82 @@ def _get_run(run_id: str) -> Run:
     return run
 
 
-def _roundtrip(run: Run) -> None:
+def _roundtrip(run: Run) -> dict:
     """Simulated workers answer every outstanding lease for the current batch.
+
+    The run lock is held only while snapshotting the leases and while each
+    report is *submitted*.  Gradient computation (including any simulated slow
+    worker delay) runs outside the lock, so operator calls such as
+    ``GET /runs/{id}`` and ``POST /runs/{id}/workers`` keep being served while
+    a worker is still computing its gradient.
 
     A held slice is not answered by the simulated workers: its result stays
     withheld until the hold is released, so the batch cannot commit.  A lease
     whose attempt was superseded by a resize is skipped, and a rejected (409)
     report is dropped as a late reply.
     """
-    if run.finished:
-        return
-    leases = [
-        Assignment(
-            batch_id=run.batch_index,
-            shard_id=s.shard_id,
-            worker_id=s.worker_id,
-            attempt=s.attempt,
-            sample_indices=s.sample_indices,
-        )
-        for s in run.shards
-        if s.status == "assigned" and not s.held
-    ]
-    for assignment in leases:
-        shard = run.shard(assignment.shard_id)
-        if shard.status != "assigned" or shard.attempt != assignment.attempt:
-            continue
-        payload = build_report(assignment, run.weights.copy())
-        try:
-            submit_report(run, payload)
-        except HTTPException as exc:
-            if exc.status_code != 409:
-                raise
+    with run.lock:
+        if run.finished:
+            return {"rounds": 0, "attempted": 0, "accepted": 0, "stale": 0}
+        snapshot = [
+            (
+                Assignment(
+                    batch_id=run.batch_index,
+                    shard_id=s.shard_id,
+                    worker_id=s.worker_id,
+                    attempt=s.attempt,
+                    sample_indices=s.sample_indices,
+                ),
+                run.weights.copy(),
+            )
+            for s in run.shards
+            if s.status == "assigned" and not s.held
+        ]
+
+    attempted = 0
+    accepted = 0
+    stale = 0
+
+    def _compute(item):
+        assignment, weights = item
+        delay = run.worker_delay_seconds.get(assignment.worker_id, 0.0)
+        if delay:
+            time.sleep(delay)
+        return assignment, build_report(assignment, weights)
+
+    # Compute every slice in parallel; the slow worker no longer blocks the
+    # coordinator (the lock is free) or the faster workers' submissions.
+    if snapshot:
+        with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, len(snapshot))) as pool:
+            futures = [pool.submit(_compute, item) for item in snapshot]
+            for future in as_completed(futures):
+                assignment, payload = future.result()
+                with run.lock:
+                    shard = run.shard(assignment.shard_id)
+                    # Resize/re-dispatch while we were computing: the lease is
+                    # gone, so do not even send the late report.
+                    if (
+                        shard.status != "assigned"
+                        or shard.attempt != assignment.attempt
+                        or shard.worker_id != assignment.worker_id
+                        or run.batch_index != assignment.batch_id
+                    ):
+                        stale += 1
+                        continue
+                attempted += 1
+                try:
+                    submit_report(run, payload)
+                    accepted += 1
+                except HTTPException as exc:
+                    if exc.status_code != 409:
+                        raise
+                    stale += 1  # late reply from a superseded lease / batch
+    return {
+        "rounds": 1 if snapshot else 0,
+        "attempted": attempted,
+        "accepted": accepted,
+        "stale": stale,
+    }
 
 
 @app.get("/health")
@@ -167,6 +235,7 @@ def create_run(req: CreateRunRequest):
             run_id=run_id,
             num_workers=req.num_workers,
             learning_rate=req.learning_rate,
+            worker_delay_seconds=dict(req.worker_delay_seconds),
         )
         run.prepare_batch(0)
         _runs[run_id] = run
@@ -229,10 +298,10 @@ def report(run_id: str, req: ReportRequest):
             "gradient": req.gradient,
         },
     )
-    if result["finished"]:
-        with run.lock:
+    with run.lock:
+        if run.finished:
             run.verification = reference.verify(run)
-    result["state"] = run.public_state()
+        result["state"] = run.public_state()
     return result
 
 
@@ -240,7 +309,8 @@ def report(run_id: str, req: ReportRequest):
 def hold(run_id: str, shard_id: str, req: HoldRequest = HoldRequest()):
     run = _get_run(run_id)
     result = set_hold(run, shard_id, req.held)
-    result["state"] = run.public_state()
+    with run.lock:
+        result["state"] = run.public_state()
     return result
 
 
@@ -248,7 +318,8 @@ def hold(run_id: str, shard_id: str, req: HoldRequest = HoldRequest()):
 def resize(run_id: str, req: ResizeRequest):
     run = _get_run(run_id)
     result = resize_workers(run, req.num_workers)
-    result["state"] = run.public_state()
+    with run.lock:
+        result["state"] = run.public_state()
     return result
 
 
@@ -256,35 +327,60 @@ def resize(run_id: str, req: ResizeRequest):
 def step(run_id: str):
     """Run one simulated worker round-trip (both worker types).
 
-    Convenience for the drill / example scripts: all currently leased slices
-    are computed and reported.  Slices held back are not reported; a stale
-    lease produces a 409 that is silently dropped, exactly like a late reply.
+    All currently leased slices are computed and reported; gradient
+    computation happens without the run lock held.  Slices held back are not
+    reported; a stale lease produces a 409 that is silently dropped, exactly
+    like a late reply.
     """
     run = _get_run(run_id)
+    summary = _roundtrip(run)
     with run.lock:
-        state = _roundtrip(run)
         if run.finished:
             run.verification = reference.verify(run)
-            state["verification"] = run.verification
-    return state
+        state = run.public_state()
+    summary["state"] = state
+    return summary
 
 
 @app.post("/runs/{run_id}/run_to_completion")
 def run_to_completion(run_id: str):
+    """Drive the run to completion without pinning the run lock.
+
+    Each round snapshots and reports the current leases while letting the lock
+    go between operations, so an operator can query status, resize the pool,
+    or hold/release a slice *while simulated workers are still computing
+    gradients*.  A resize that invalidates outstanding leases simply leaves
+    this request with no progress for that round; the re-dispatched leases are
+    picked up on the next round, so the same auto request keeps advancing
+    according to the currently valid dispatches.  A held slice keeps the run
+    blocked and is reported back via ``blocked_by_hold`` (the original
+    interface contract).  Every batch still commits at most once, atomically.
+    """
     run = _get_run(run_id)
-    with run.lock:
-        for _ in range(1000):
+    rounds = 0
+    stale_total = 0
+    while rounds < MAX_AUTO_ROUNDS:
+        with run.lock:
             if run.finished:
                 break
-            before = (run.batch_index, run.committed_samples, len(run.history))
-            _roundtrip(run)
-            after = (run.batch_index, run.committed_samples, len(run.history))
-            if after == before:
-                break  # blocked (held slice / no lease can progress)
+            actionable = [
+                s for s in run.shards if s.status == "assigned" and not s.held
+            ]
+        if not actionable:
+            # Blocked: either a slice is withheld, or every outstanding slice
+            # is already reported and only a hold release can commit the batch.
+            break
+        summary = _roundtrip(run)
+        rounds += summary["rounds"]
+        stale_total += summary["stale"]
+    with run.lock:
         if run.finished:
             run.verification = reference.verify(run)
         state = run.public_state()
-    state["blocked_by_hold"] = list(state["held_shards"])
+        blocked_by_hold = [s.shard_id for s in run.held_shards()]
+    state["blocked_by_hold"] = blocked_by_hold
+    state["auto_rounds"] = rounds
+    state["late_reports_dropped"] = stale_total
     return state
 
 

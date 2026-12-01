@@ -23,3 +23,21 @@ services:
       COORDINATOR_URL: http://coordinator:8000
     command: ["python", "-m", "app.drill_client", "--base-url", "http://coordinator:8000"]
     restart: "no"
+
+  # Slow-worker + mid-batch shrink concurrency demo.  It is attached to the
+  # "demo" profile so the default `docker compose up` still runs just the
+  # coordinator and the original drill; start it explicitly with:
+  #   docker compose --profile demo up --build
+  demo:
+    profiles: ["demo"]
+    build: .
+    depends_on:
+      coordinator:
+        condition: service_healthy
+    command:
+      - "python"
+      - "-m"
+      - "demo.slow_worker_resize_demo"
+      - "--base-url"
+      - "http://coordinator:8000"
+    restart: "no"
